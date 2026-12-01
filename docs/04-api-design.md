@@ -119,19 +119,13 @@ Content-Type: application/json
 | API | Bộ lọc / tham số | Ý nghĩa |
 |---|---|---|
 | `GET /api/locations` | `q` (tùy chọn) | Danh sách Location để lấy ID và tìm chuyến |
-| `GET /api/trips` | `originId`, `destinationId`, `departureDate`, `page`, `size` | Tìm kiếm các chuyến xe; ngày có dạng `YYYY-MM-DD`; kết quả sắp theo giờ khởi hành rồi `id` |
+| `GET /api/trips` | `originId`, `destinationId`, `departureDate` | Tìm kiếm các chuyến xe; ngày có dạng `YYYY-MM-DD` |
 | `GET /api/trips/{tripId}` | `tripId` | Chi tiết một chuyến xe |
 
 Ví dụ:
 
 ```http
 GET /api/trips?originId=1&destinationId=2&departureDate=2026-11-10
-```
-
-Không gửi `page` và `size` thì API trả toàn bộ chuyến khớp như trước. Gửi ít nhất một trong hai thì phần thiếu lấy mặc định `page=0`, `size=20`; `page` phải từ 0 và `size` từ 1 đến 100, sai thì trả 400. Response vẫn là mảng `TripResponse`, không kèm tổng số dòng:
-
-```http
-GET /api/trips?departureDate=2026-11-10&page=0&size=20
 ```
 
 Dữ liệu trả về có thể chứa điểm đi/đến, thời điểm khởi hành, giá, ghế còn lại, phương tiện, nhà xe và trạng thái; **tên trường và cấu trúc lồng nhau theo `TripResponse` thực tế trong OpenAPI**. Tài liệu cũ có các ví dụ `TripResponse` không đồng nhất giữa list/detail, nên không coi các ví dụ đó là schema chính thức.
@@ -150,7 +144,6 @@ Ví dụ tạo Booking:
 POST /api/bookings
 Content-Type: application/json
 Authorization: Bearer <token>
-Idempotency-Key: purchase-01J7M4QZ
 ```
 
 ```json
@@ -162,17 +155,7 @@ Idempotency-Key: purchase-01J7M4QZ
 }
 ```
 
-Khi tạo thành công, API trả `201 Created` cùng thông tin Booking. Booking mới có trạng thái `CONFIRMED`.
-
-`Idempotency-Key` là header tùy chọn, dài 1–128 ký tự ASCII trong tập `[A-Za-z0-9._:-]`. Client giữ cùng key cho mọi lần gửi của một ý định mua và dùng key mới khi mua lần khác. Khóa được lưu theo từng user và theo vòng đời Booking.
-
-| Trường hợp | Kết quả |
-|---|---|
-| Không gửi key hoặc tạo thành công với key mới | `201 Created` |
-| Cùng user, key và payload đã xử lý thành công | `200 OK`, cùng ID và trạng thái hiện tại, kể cả `CANCELLED` |
-| Cùng user và key, thay đổi một trường trong payload | `409 IDEMPOTENCY_KEY_REUSED` |
-| Header rỗng hoặc sai định dạng | `400 INVALID_REQUEST` |
-| PostgreSQL hết thời gian chờ khi giành key | `503 BOOKING_CLAIM_TIMEOUT`, client có thể gửi lại cùng key |
+Tạo thành công: `201 Created`, response chứa thông tin Booking (mã Booking, chuyến xe, số lượng, giá, trạng thái, thời điểm đặt). Booking đã hủy có trạng thái `CANCELLED`; các Booking hợp lệ mới được tạo có trạng thái `CONFIRMED` theo hợp đồng hiện tại.
 
 **Tính nhất quán:** `BookingService` dùng `@Transactional`; tạo Booking khóa Trip bằng `PESSIMISTIC_WRITE`, giảm ghế bằng update có điều kiện không âm rồi lưu Booking. Hủy khóa Booking rồi Trip, kiểm tra capacity, hoàn ghế rồi đổi trạng thái. Hết ghế trả `409 INSUFFICIENT_SEATS`; Trip không `SCHEDULED`, hủy lặp hoặc không thể hoàn ghế trả `400 BUSINESS_ERROR`. Không coi mọi `409` là sự cố hạ tầng.
 

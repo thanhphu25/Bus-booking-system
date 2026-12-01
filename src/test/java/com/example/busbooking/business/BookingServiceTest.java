@@ -1,9 +1,6 @@
 package com.example.busbooking.business;
 
-import com.example.busbooking.business.port.repository.BookingIdempotencyRepository;
 import com.example.busbooking.business.port.repository.BookingRepository;
-import com.example.busbooking.business.port.repository.BookingTripSnapshot;
-import com.example.busbooking.business.port.repository.TripBookingRepository;
 import com.example.busbooking.business.port.repository.TripRepository;
 import com.example.busbooking.business.service.BookingService;
 import com.example.busbooking.domain.enums.BookingStatus;
@@ -11,7 +8,6 @@ import com.example.busbooking.domain.enums.TripStatus;
 import com.example.busbooking.domain.exception.BusinessException;
 import com.example.busbooking.domain.exception.ForbiddenOperationException;
 import com.example.busbooking.domain.exception.InsufficientSeatsException;
-import com.example.busbooking.domain.exception.IdempotencyKeyReusedException;
 import com.example.busbooking.domain.exception.ResourceNotFoundException;
 import com.example.busbooking.domain.model.Booking;
 import com.example.busbooking.domain.model.Trip;
@@ -43,19 +39,18 @@ class BookingServiceTest {
 
     @Mock
     private TripRepository tripRepository;
-    @Mock
-    private TripBookingRepository tripBookingRepository;
-    @Mock
-    private BookingIdempotencyRepository idempotencyRepository;
 
     @InjectMocks
     private BookingService bookingService;
 
     @Test
     void create_whenValid_shouldSaveConfirmedBookingAndDecreaseSeats() {
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.of(
-                snapshot(TripStatus.SCHEDULED, new BigDecimal("150000"), 5)));
-        when(tripBookingRepository.reserveSeats(TRIP_ID, 2)).thenReturn(true);
+        Trip trip = mock(Trip.class);
+        when(tripRepository.findByIdForUpdate(TRIP_ID)).thenReturn(Optional.of(trip));
+        when(trip.getStatus()).thenReturn(TripStatus.SCHEDULED);
+        when(trip.getAvailableSeats()).thenReturn(5);
+        when(trip.getPrice()).thenReturn(new BigDecimal("150000"));
+        when(tripRepository.updateAvailableSeats(TRIP_ID, -2)).thenReturn(true);
 
         Booking savedBooking = mock(Booking.class);
         when(bookingRepository.save(any(Booking.class))).thenReturn(savedBooking);
@@ -74,55 +69,7 @@ class BookingServiceTest {
         assertEquals(BookingStatus.CONFIRMED, newBooking.getStatus());
         assertNotNull(newBooking.getBookingCode());
         assertTrue(newBooking.getBookingCode().startsWith("BK-"));
-        verify(tripBookingRepository).reserveSeats(TRIP_ID, 2);
-        verifyNoInteractions(idempotencyRepository, tripRepository);
-    }
-
-    @Test
-    void create_withClaimedKey_shouldUseThePersistedBookingId() {
-        Booking booking = mock(Booking.class);
-        when(idempotencyRepository.claim(eq(USER_ID), eq("intent-1"), anyString())).thenReturn(true);
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.of(
-                snapshot(TripStatus.SCHEDULED, BigDecimal.TEN, 5)));
-        when(tripBookingRepository.reserveSeats(TRIP_ID, 1)).thenReturn(true);
-        when(bookingRepository.save(any(Booking.class))).thenReturn(booking);
-        when(booking.getId()).thenReturn(BOOKING_ID);
-
-        assertEquals(new BookingService.CreateResult(booking, false),
-                bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 1, "intent-1"));
-
-        var order = inOrder(idempotencyRepository, tripBookingRepository, bookingRepository);
-        order.verify(idempotencyRepository).claim(eq(USER_ID), eq("intent-1"), anyString());
-        order.verify(tripBookingRepository).lockForBooking(TRIP_ID);
-        order.verify(tripBookingRepository).reserveSeats(TRIP_ID, 1);
-        order.verify(bookingRepository).save(any(Booking.class));
-        order.verify(idempotencyRepository).complete(USER_ID, "intent-1", BOOKING_ID);
-    }
-
-    @Test
-    void create_withReplayedKey_shouldReadBookingWithoutAccessingTrip() {
-        Booking booking = mock(Booking.class);
-        when(idempotencyRepository.find(USER_ID, "intent-1")).thenAnswer(call -> {
-            var captor = ArgumentCaptor.forClass(String.class);
-            verify(idempotencyRepository).claim(eq(USER_ID), eq("intent-1"), captor.capture());
-            return Optional.of(new BookingIdempotencyRepository.Claim(captor.getValue(), BOOKING_ID));
-        });
-        when(bookingRepository.findById(BOOKING_ID)).thenReturn(Optional.of(booking));
-
-        assertEquals(new BookingService.CreateResult(booking, true),
-                bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 1, "intent-1"));
-        verifyNoInteractions(tripRepository, tripBookingRepository);
-        verifyNoMoreInteractions(bookingRepository);
-    }
-
-    @Test
-    void create_withDifferentFingerprint_shouldRejectBeforeReadingTripOrBooking() {
-        when(idempotencyRepository.find(USER_ID, "intent-1"))
-                .thenReturn(Optional.of(new BookingIdempotencyRepository.Claim("different", BOOKING_ID)));
-
-        assertThrows(IdempotencyKeyReusedException.class,
-                () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 1, "intent-1"));
-        verifyNoInteractions(tripRepository, tripBookingRepository, bookingRepository);
+        verify(tripRepository).updateAvailableSeats(TRIP_ID, -2);
     }
 
     @Test
@@ -131,12 +78,12 @@ class BookingServiceTest {
                 () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 0));
 
         assertEquals("Quantity must be greater than zero", exception.getMessage());
-        verifyNoInteractions(tripRepository, tripBookingRepository, bookingRepository);
+        verifyNoInteractions(tripRepository, bookingRepository);
     }
 
     @Test
     void create_whenTripDoesNotExist_shouldThrowNotFound() {
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.empty());
+        when(tripRepository.findByIdForUpdate(TRIP_ID)).thenReturn(Optional.empty());
 
         assertThrows(ResourceNotFoundException.class,
                 () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 1));
@@ -145,31 +92,36 @@ class BookingServiceTest {
 
     @Test
     void create_whenTripIsNotScheduled_shouldReject() {
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.of(
-                snapshot(TripStatus.CANCELLED, BigDecimal.TEN, 5)));
+        Trip trip = mock(Trip.class);
+        when(tripRepository.findByIdForUpdate(TRIP_ID)).thenReturn(Optional.of(trip));
+        when(trip.getStatus()).thenReturn(TripStatus.CANCELLED);
 
         assertThrows(BusinessException.class,
                 () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 1));
-        verify(tripBookingRepository, never()).reserveSeats(anyLong(), anyInt());
+        verify(tripRepository, never()).updateAvailableSeats(anyLong(), anyInt());
         verifyNoInteractions(bookingRepository);
     }
 
     @Test
     void create_whenNotEnoughSeats_shouldReject() {
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.of(
-                snapshot(TripStatus.SCHEDULED, BigDecimal.TEN, 1)));
+        Trip trip = mock(Trip.class);
+        when(tripRepository.findByIdForUpdate(TRIP_ID)).thenReturn(Optional.of(trip));
+        when(trip.getStatus()).thenReturn(TripStatus.SCHEDULED);
+        when(trip.getAvailableSeats()).thenReturn(1);
 
         assertThrows(InsufficientSeatsException.class,
                 () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 2));
-        verify(tripBookingRepository, never()).reserveSeats(anyLong(), anyInt());
+        verify(tripRepository, never()).updateAvailableSeats(anyLong(), anyInt());
         verifyNoInteractions(bookingRepository);
     }
 
     @Test
     void create_whenSeatUpdateFails_shouldRejectWithoutSaving() {
-        when(tripBookingRepository.lockForBooking(TRIP_ID)).thenReturn(Optional.of(
-                snapshot(TripStatus.SCHEDULED, BigDecimal.TEN, 3)));
-        when(tripBookingRepository.reserveSeats(TRIP_ID, 2)).thenReturn(false);
+        Trip trip = mock(Trip.class);
+        when(tripRepository.findByIdForUpdate(TRIP_ID)).thenReturn(Optional.of(trip));
+        when(trip.getStatus()).thenReturn(TripStatus.SCHEDULED);
+        when(trip.getAvailableSeats()).thenReturn(3);
+        when(tripRepository.updateAvailableSeats(TRIP_ID, -2)).thenReturn(false);
 
         assertThrows(InsufficientSeatsException.class,
                 () -> bookingService.create(USER_ID, TRIP_ID, "A", "0901234567", 2));
@@ -298,9 +250,5 @@ class BookingServiceTest {
 
         verify(tripRepository, never()).updateAvailableSeats(anyLong(), anyInt());
         verify(bookingRepository, never()).updateStatus(anyLong(), any(BookingStatus.class));
-    }
-
-    private static BookingTripSnapshot snapshot(TripStatus status, BigDecimal price, int availableSeats) {
-        return new BookingTripSnapshot(TRIP_ID, status, price, availableSeats);
     }
 }

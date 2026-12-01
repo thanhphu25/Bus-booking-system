@@ -11,6 +11,12 @@ public interface TripRepository {
 
     Trip save(Trip trip);
 
+    List<Trip> search(
+            Long originId,
+            Long destinationId,
+            LocalDate departureDate
+    );
+
     Optional<Trip> findById(Long tripId);
 
     Optional<Trip> findByIdForUpdate(Long tripId);

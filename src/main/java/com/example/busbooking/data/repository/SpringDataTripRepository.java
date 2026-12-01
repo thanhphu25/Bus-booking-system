@@ -1,10 +1,8 @@
 
 package com.example.busbooking.data.repository;
 
-import com.example.busbooking.business.result.TripSearchResult;
 import com.example.busbooking.data.entity.TripEntity;
 import jakarta.persistence.LockModeType;
-import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
@@ -35,12 +33,11 @@ public interface SpringDataTripRepository
                                   boolean skipRoute, boolean skipStatus, boolean skipDate);
 
     // Giữ nguyên API mà RepositoryAdapter đang sử dụng
-    default List<TripSearchResult> search(
+    default List<TripEntity> search(
             Long originId,
             Long destinationId,
             LocalDateTime departureDate,
-            LocalDateTime departureDateEnd,
-            Pageable pageable
+            LocalDateTime departureDateEnd
     ) {
         if ((departureDate == null) != (departureDateEnd == null)) {
             throw new IllegalArgumentException(
@@ -55,25 +52,20 @@ public interface SpringDataTripRepository
                 departureDateEnd,
                 originId == null,
                 destinationId == null,
-                departureDate == null,
-                pageable
+                departureDate == null
         );
     }
 
-    // Selects only the response columns, so no entities are built or tracked for a search.
     @Query("""
-        SELECT new com.example.busbooking.business.result.TripSearchResult(
-            t.id, t.routeId, t.vehicleId, o.name, d.name, r.estimatedDurationMinutes,
-            v.vehicleType, v.seatCapacity, op.name,
-            t.departureTime, t.arrivalTime, t.price, t.availableSeats, t.status)
+        SELECT t
         FROM TripEntity t
-        JOIN t.route r
-        JOIN r.origin o
-        JOIN r.destination d
-        JOIN t.vehicle v
-        JOIN v.operator op
-        WHERE (:skipOrigin = true OR o.id = :originId)
-          AND (:skipDestination = true OR d.id = :destinationId)
+        JOIN FETCH t.route r
+        JOIN FETCH r.origin
+        JOIN FETCH r.destination
+        JOIN FETCH t.vehicle v
+        JOIN FETCH v.operator
+        WHERE (:skipOrigin = true OR r.origin.id = :originId)
+          AND (:skipDestination = true OR r.destination.id = :destinationId)
           AND (
               :skipDate = true
               OR (
@@ -81,17 +73,16 @@ public interface SpringDataTripRepository
                   AND t.departureTime < :departureDateEnd
               )
           )
-        ORDER BY t.departureTime ASC, t.id ASC
+        ORDER BY t.departureTime ASC
         """)
-    List<TripSearchResult> searchFiltered(
+    List<TripEntity> searchFiltered(
             @Param("originId") Long originId,
             @Param("destinationId") Long destinationId,
             @Param("departureDate") LocalDateTime departureDate,
             @Param("departureDateEnd") LocalDateTime departureDateEnd,
             @Param("skipOrigin") boolean skipOrigin,
             @Param("skipDestination") boolean skipDestination,
-            @Param("skipDate") boolean skipDate,
-            Pageable pageable
+            @Param("skipDate") boolean skipDate
     );
 
     @Query("""

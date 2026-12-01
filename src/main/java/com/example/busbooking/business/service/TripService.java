@@ -111,6 +111,18 @@ public class TripService {
         return vehicle;
     }
 
+    public List<Trip> searchTrips(
+            Long originId,
+            Long destinationId,
+            LocalDate departureDate) {
+
+        return tripRepository.search(
+                originId,
+                destinationId,
+                departureDate
+        );
+    }
+
     public Trip getTripById(Long tripId) {
         return tripRepository.findById(tripId)
                 .orElseThrow(() ->
