@@ -106,6 +106,7 @@ Khi kết nối database thành công, **Flyway kiểm tra/áp dụng các migra
 | [7 Kết quả kiểm thử tải](load-tests/README.md) | Kết quả baseline Locust, CSV và console |
 | [8 Hướng dẫn kiểm thử tải](load-tests/scripts/load_testing.md) | Hướng dẫn chạy Locust, tạo fixture và phân tích kết quả |
 | [9 Đối chứng Pha 2B](load-tests/phase2/b/README.md) | Notebook Kaggle và đối soát booking khi gửi lại request |
+| [10 Kết quả tích hợp Pha 2 A+B+C](load-tests/results/phase2/phase2-abc-results-20261201T151640-745003Z/README.md) | Kết quả Kaggle của bản gộp và đối chiếu với benchmark riêng của A, B và C |
 
 > **Lưu ý:** Không commit `.env`, mật khẩu, JWT/OTP secret hay dữ liệu cá nhân thật. Khi thay đổi database, tạo migration Flyway mới thay vì sửa migration đã áp dụng.
 
