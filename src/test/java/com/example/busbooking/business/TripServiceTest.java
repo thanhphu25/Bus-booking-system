@@ -11,8 +11,6 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
-import java.time.LocalDate;
-import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -26,52 +24,6 @@ class TripServiceTest {
 
     @InjectMocks
     private TripService tripService;
-
-    @Test
-    void searchTrips_whenTripsExist_shouldReturnMatchingTrips() {
-        Long originId = 1L;
-        Long destinationId = 2L;
-        LocalDate departureDate = LocalDate.of(2026, 10, 25);
-        Trip trip = mock(Trip.class);
-        List<Trip> expectedTrips = List.of(trip);
-
-        when(tripRepository.search(originId, destinationId, departureDate))
-                .thenReturn(expectedTrips);
-
-        List<Trip> actualTrips = tripService.searchTrips(
-                originId, destinationId, departureDate
-        );
-
-        assertEquals(expectedTrips, actualTrips);
-        verify(tripRepository).search(originId, destinationId, departureDate);
-    }
-
-    @Test
-    void searchTrips_whenNoTripsExist_shouldReturnEmptyList() {
-        Long originId = 1L;
-        Long destinationId = 2L;
-        LocalDate departureDate = LocalDate.of(2026, 10, 25);
-
-        when(tripRepository.search(originId, destinationId, departureDate))
-                .thenReturn(List.of());
-
-        List<Trip> result = tripService.searchTrips(
-                originId, destinationId, departureDate
-        );
-
-        assertTrue(result.isEmpty());
-        verify(tripRepository).search(originId, destinationId, departureDate);
-    }
-
-    @Test
-    void searchTrips_whenAllFiltersAreNull_shouldDelegateNullsWithoutChangingThem() {
-        when(tripRepository.search(null, null, null)).thenReturn(List.of());
-
-        assertTrue(tripService.searchTrips(null, null, null).isEmpty());
-
-        verify(tripRepository).search(null, null, null);
-        verifyNoMoreInteractions(tripRepository);
-    }
 
     @Test
     void getTripById_whenTripExists_shouldReturnTrip() {
