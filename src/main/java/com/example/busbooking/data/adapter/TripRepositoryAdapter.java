@@ -51,25 +51,6 @@ public class TripRepositoryAdapter implements TripRepository {
     }
 
     @Override
-    public List<Trip> search(
-            Long originId,
-            Long destinationId,
-            LocalDate departureDate) {
-
-        List<TripEntity> entities =
-                springDataTripRepository.search(
-                        originId,
-                        destinationId,
-                        departureDate == null ? null : departureDate.atStartOfDay(),
-                        departureDate == null ? null : departureDate.plusDays(1).atStartOfDay()
-                );
-
-        return entities.stream()
-                .map(tripPersistenceMapper::toDomain)
-                .toList();
-    }
-
-    @Override
     public Optional<Trip> findById(Long tripId) {
         return springDataTripRepository.findDetailedById(tripId)
                 .map(tripPersistenceMapper::toDomain);
