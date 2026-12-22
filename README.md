@@ -110,11 +110,140 @@ Khi kết nối database thành công, **Flyway kiểm tra/áp dụng các migra
 
 > **Lưu ý:** Không commit `.env`, mật khẩu, JWT/OTP secret hay dữ liệu cá nhân thật. Khi thay đổi database, tạo migration Flyway mới thay vì sửa migration đã áp dụng.
 
-### Gợi ý cải tiến cho Pha 2
 
-- **PostgreSQL và tìm kiếm chuyến xe:** Truy vấn hiện trả về toàn bộ danh sách, còn một số index tăng tốc đã được hoãn ở V16; nên phân tích bằng `EXPLAIN ANALYZE` trên dữ liệu đại diện để chọn index phù hợp và bổ sung phân trang.
-- **Booking đồng thời:** Pha 1 đã có transaction, khóa bi quan và cập nhật ghế có điều kiện. Pha 2B bổ sung `Idempotency-Key` để tránh tạo booking lặp khi client gửi lại yêu cầu. Đo thời gian giữ khóa và tối ưu đường đọc Trip lúc tạo vé thuộc Pha 2C.
-- **Redis Cache cho API đọc:** Các lượt đọc lặp lại có thể làm tăng tải PostgreSQL; cân nhắc cache địa điểm và kết quả tìm chuyến với TTL, cơ chế vô hiệu hóa khi dữ liệu thay đổi. Số ghế khi đặt vé vẫn phải được kiểm tra và cập nhật tại database trong transaction.
-- **Monitoring và logging:** Bổ sung metric độ trễ API, lỗi, connection pool và thời gian chờ khóa để hỗ trợ phát hiện điểm nghẽn. Chuẩn hóa log có mã liên kết request và cảnh báo, đồng thời che thông tin nhạy cảm.
-- **Mở rộng, Docker và CI/CD:** Trên nền Dockerfile/Compose hiện có, chuẩn hóa cấu hình triển khai, bổ sung health check cho backend và pipeline kiểm thử, build image, triển khai. Trước khi chạy nhiều backend instance, cần đưa bộ đếm rate limit đang lưu trong bộ nhớ sang cơ chế dùng chung.
-- **Kiểm thử tải và bảo mật:** Mở rộng baseline Locust bằng dữ liệu lớn hơn, nhiều tài khoản, tải hỗn hợp đọc/ghi và tranh chấp trên cùng chuyến, kết hợp kiểm tra tính nhất quán ghế. Bổ sung kiểm thử bảo mật tự động và quét dependency để mở rộng độ bao phủ cho JWT, OTP, phân quyền và rate limit đã có.
+## 7. Cải tiến hệ thống pha 2
+
+Ở Pha 1, hệ thống đọc và trả dư dữ liệu khi tìm chuyến, có thể tạo vé trùng khi ứng dụng gửi lại yêu cầu, và thực hiện thêm truy vấn trong lúc khóa chuyến. Pha 2 thực hiện cải tiến A thêm chỉ mục, phân trang và chỉ lấy dữ liệu cần hiển thị. Cải tiến B dùng mã yêu cầu để nhận biết lần đặt đã xử lý. Cải tiến C chỉ đọc thông tin cần để tạo vé trong lúc giữ khóa.
+
+Kết quả của mỗi cải tiến được đối chiếu với Pha 1 (baseline) chạy trong cùng phiên kiểm thử.[Báo cáo chi tiết Pha 2](docs/08-bao-cao-cai-tien-kien-truc-pha-2.md)
+
+### 7.1. Đọc và trả dư dữ liệu khi tìm chuyến – Cải tiến A
+
+#### Vấn đề hệ thống gặp phải
+
+1. Trong bài đo Pha 1, tìm theo ngày hoặc theo ngày kèm tuyến phải quét toàn bộ bảng chuyến.
+2. API trả toàn bộ danh sách dù người dùng chỉ cần xem vài chuyến đầu.
+3. Truy vấn đọc nhiều trường hơn mức cần để hiển thị danh sách.
+
+> Ví dụ, bạn chỉ muốn xem 20 chuyến đầu trong một ngày có 286 chuyến. Pha 1 vẫn quét cả bảng, đọc thêm các cột ngoài phần danh sách và gửi về đủ 286 chuyến.
+
+Trong [lượt tìm chuyến theo ngày của Pha 1](load-tests/results/phase2/phase2-a-20261124T120538Z/trace/P1/plans.csv#L5), PostgreSQL quét toàn bộ bảng `trips` (`Seq Scan trips`) vì chưa có index phù hợp cho bộ lọc theo ngày khởi hành. Trong 53.412 chuyến được kiểm tra, [286](load-tests/results/phase2/phase2-a-20261124T120538Z/trace/P1/date-only-trip-scan.json#L14) chuyến khớp ngày và [53.126](load-tests/results/phase2/phase2-a-20261124T120538Z/trace/P1/date-only-trip-scan.json#L17) chuyến bị loại. Truy vấn đọc 36 cột, gồm cả thông tin liên hệ của nhà xe. Vì chưa phân trang, API gửi đủ [286 chuyến khớp ngày](load-tests/results/phase2/phase2-a-20261124T120538Z/trace/P1/response_ids.json#L50) về ứng dụng dù người dùng chỉ cần xem 20 chuyến đầu.
+
+#### Cải tiến
+
+1. A1 – Thêm index theo thời gian khởi hành và tuyến để PostgreSQL tìm nhanh nhóm chuyến phù hợp.
+2. A2 – Phân trang tại PostgreSQL theo `page` và `size`. Ví dụ, `page=0&size=20` chỉ trả 20 chuyến đầu để ứng dụng tải đúng trang đang xem.
+3. A3 – Dùng projection để truy vấn trực tiếp các cột cần hiển thị như giờ khởi hành, giá vé và số ghế trống.
+
+Ba thay đổi giúp hệ thống bớt dữ liệu phải tra cứu, xử lý và gửi đi để người dùng thấy danh sách chuyến sớm hơn.
+
+#### Kết quả so sánh
+
+Mô phỏng 10 người dùng gửi liên tục `GET /api/trips` trên dữ liệu 53.412 chuyến. Ngày được lọc có 286 chuyến phù hợp. Mỗi cấu hình chạy ba lượt, mỗi lượt làm nóng 60 giây rồi đo trong 120 giây. A1 so với Pha 1 khi cùng trả đầy đủ, A2 so trả đầy đủ với trang đầu 20 chuyến trên cùng bản, còn A3 so với A2 khi cùng trả đầy đủ. p95 và RPS là trung vị của ba lượt.
+
+| Cải tiến | Chỉ số | Trước | Sau | Thay đổi |
+|---|---|---:|---:|---:|
+| A1 · Pha 1 → bản có chỉ mục | p95 (ms) | 71,58 | **42,27** | **Giảm 41,0%** |
+| A2 · Trả đầy đủ → trang đầu | Số chuyến mỗi phản hồi | 286 | **20** | **Giảm 266 chuyến** |
+| A2 · Trả đầy đủ → trang đầu | Dung lượng phản hồi (byte) | 128.406 | **8.966** | **Giảm 93,0%** |
+| A2 · Trả đầy đủ → trang đầu | p95 (ms) | 47,61 | **22,99** | **Giảm 51,7%** |
+| A3 · A2 → A3, cùng trả đủ 286 chuyến | Số cột dữ liệu đọc cho mỗi chuyến | 36 | **14** | **Giảm 22 cột** |
+| A3 · A2 → A3, cùng trả đủ 286 chuyến | p95 (ms) | 47,61 | **32,11** | **Giảm 32,5%** |
+| Tổng thể A · Pha 1 trả đủ → A3 trả trang đầu | p95 (ms) | 76,56 | **20,64** | **Giảm 73,0%** |
+| Tổng thể A · Pha 1 trả đủ → A3 trả trang đầu | RPS | 178,2 | **702,0** | **Gấp 3,9 lần** |
+
+[Kết quả đo A1](load-tests/results/phase2/phase2-a-20261124T120538Z/README.md) · [Kết quả đo A2 và A3](load-tests/results/phase2/phase2-a-20261124T190521Z/README.md)
+
+### 7.2. Đặt vé trùng khi gửi lại yêu cầu – Cải tiến B
+
+#### Vấn đề hệ thống gặp phải
+
+Nếu mất phản hồi sau khi đặt vé thành công, gửi lại yêu cầu có thể tạo booking trùng và trừ ghế lần nữa.
+
+> Ví dụ, bạn mua một vé khi xe còn 3 ghế. Mạng ngắt sau khi hệ thống lưu vé, nên ứng dụng gửi lại yêu cầu. Pha 1 có thể tạo tổng cộng 2 booking và làm số ghế trống giảm từ 3 xuống 1.
+
+Ở [lần mua `B-00030` trong bài đo Pha 1](load-tests/results/phase2/phase2-b-20261118T154839Z/01_retry_P1/intent_results.csv#L31), ứng dụng gửi yêu cầu hai lần cho cùng một lượt mua một vé. Hệ thống coi lần gửi lại là lượt mua mới nên tạo hai booking và trừ hai ghế, thừa một ghế so với yêu cầu ban đầu.
+
+#### Cải tiến
+
+Dùng `Idempotency-Key` làm mã cho mỗi lần đặt vé. Ràng buộc duy nhất theo người mua và mã bảo đảm chỉ một yêu cầu được tạo vé, kể cả khi hai yêu cầu đến cùng lúc. Khi gửi lại cùng mã và nội dung, ứng dụng nhận booking đã lưu.
+
+Nhờ vậy, người dùng có thể thử lại khi mất phản hồi mà một lần mua vẫn chỉ tạo một booking và trừ ghế một lần.
+
+#### Kết quả so sánh
+
+Mô phỏng 20 người dùng gửi `POST /api/bookings` trên 1.000 chuyến, mỗi chuyến có 4 ghế. Mỗi bản chạy ba lượt cho từng kịch bản. Kịch bản đầu gửi 1.000 yêu cầu mua một vé. Kịch bản còn lại gửi thêm 200 yêu cầu cùng mã, gồm 100 yêu cầu gửi sau và 100 yêu cầu gửi đồng thời với lần gửi đầu. Bảng đối chiếu booking, số ghế bị trừ thừa và trung vị p95 của ba lượt.
+
+| Chỉ số | Pha 1 | Pha 2B | Thay đổi |
+|---|---:|---:|---:|
+| Booking được tạo trong lượt có gửi lại | 1.200 | **1.000** | **Giảm 200 booking** |
+| Booking trùng | 200 | **0** | **Giảm 200 booking** |
+| Ghế bị trừ thừa | 200 | **0** | **Giảm 200 ghế** |
+| p95 của nhóm yêu cầu gửi lại (ms) | 206,94 | **178,47** | **Giảm 13,8%** |
+| p95 của lượt chỉ gửi một lần (ms) | 209,01 | 222,92 | Tăng 6,7% |
+
+Lần đặt đầu tiên có thêm bước lưu mã yêu cầu và kết quả để hệ thống có thể trả lại khi người dùng gửi lại. [Kết quả kiểm thử Pha 2B](load-tests/results/phase2/phase2-b-20261118T154839Z/README.md)
+
+### 7.3. Truy vấn dư trong lúc khóa chuyến để tạo vé – Cải tiến C
+
+#### Vấn đề hệ thống gặp phải
+
+Luồng tạo vé đọc thêm dữ liệu tuyến, địa điểm, xe và nhà xe trong lúc khóa chuyến, khiến các yêu cầu đặt cùng chuyến phải chờ lâu hơn.
+
+> Ví dụ, An và Bình cùng đặt một chuyến vẫn còn đủ ghế. Khi hệ thống đang giữ khóa để xử lý vé của An và đọc thêm thông tin tuyến, xe, yêu cầu của Bình phải chờ mới được kiểm tra ghế.
+
+Trong [bản ghi SQL của lượt đặt 4.000 vé ở Pha 1](load-tests/results/phase2/phase2-c-20261126T010717Z/01_u20_concentrated_P1/sql.csv#L2-L11), hệ thống thực hiện 20.000 lượt đọc tuyến, điểm đi, điểm đến, xe và nhà xe, tức 5 truy vấn đọc thêm mỗi booking. Các lượt đọc này diễn ra trong lúc giữ khóa chuyến, khiến những yêu cầu đặt cùng chuyến phải chờ thêm.
+
+#### Cải tiến
+
+Khóa dòng chuyến (row lock) và chỉ lấy mã chuyến, trạng thái, giá vé và số ghế trống để tạo snapshot dùng khi đặt vé. Hệ thống trừ ghế và lưu booking trong cùng một transaction, nên hai thay đổi cùng thành công hoặc cùng được hoàn tác.
+
+Cách này giảm công việc trong lúc giữ khóa để xử lý nhanh hơn khi nhiều người đặt cùng chuyến, đồng thời vẫn kiểm soát đúng số ghế còn trống.
+
+#### Kết quả so sánh
+
+Mô phỏng 20 người dùng gửi 4.000 yêu cầu mua một vé trên 100 chuyến, mỗi chuyến có 40 ghế. Các yêu cầu được gom theo chuyến để tạo tải tập trung và bỏ `Idempotency-Key` để đo riêng luồng tạo vé. Mỗi bản chạy ba lượt với cùng dữ liệu ban đầu. Bảng so số lệnh SQL mỗi booking và trung vị p95, RPS của ba lượt.
+
+| Chỉ số | Pha 1 | Pha 2C | Thay đổi |
+|---|---:|---:|---:|
+| Truy vấn đọc thêm thông tin tuyến, địa điểm, xe và nhà xe mỗi booking | 5 | **0** | **Giảm 5 truy vấn** |
+| Tổng số lệnh SQL mỗi booking | 11 | **7** | **Giảm 4 lệnh** |
+| p95 tạo vé (ms) | 203,0 | **178,1** | **Giảm 12,3%** |
+| RPS | 205,6 | **237,8** | **Tăng 15,7%** |
+
+Đối soát xác nhận số ghế trống cộng số ghế đã đặt khớp với sức chứa của từng chuyến thử nghiệm. [Kết quả kiểm thử Pha 2C](load-tests/results/phase2/phase2-c-20261126T010717Z/README.md)
+
+### 7.4. Kết quả hệ thống sau ba cải tiến
+
+Pha 1 và bản gộp A+B+C chạy năm kịch bản trong bảng trên cùng phiên Kaggle, ở mức 10 và 20 luồng gửi yêu cầu. Mỗi cấu hình lặp ba lượt, khôi phục dữ liệu ban đầu và làm nóng hệ thống trước khi đo. Trong kịch bản xem trang đầu và tải hỗn hợp, Pha 1 trả toàn bộ danh sách, còn Pha 2 trả 20 chuyến đầu. Hai bản xử lý tổng cộng 88.800 yêu cầu thành công qua 60 lượt, với 0 lỗi. Bảng ghi trung vị ba lượt ở mức 20 luồng và phần trăm thay đổi so với Pha 1.
+
+| Kịch bản | p95 Pha 1 (ms) | p95 Pha 2 (ms) | RPS Pha 1 | RPS Pha 2 |
+|---|---:|---:|---:|---:|
+| Tìm chuyến, trả đầy đủ | 232,88 | **169,39 (−27,3%)** | 130,42 | **222,24 (+70,4%)** |
+| Tìm chuyến, xem trang đầu | 235,76 | **109,80 (−53,4%)** | 129,76 | **314,81 (+142,6%)** |
+| Nhiều yêu cầu đặt cùng chuyến, không dùng mã chống đặt trùng | 334,24 | **299,78 (−10,3%)** | 114,93 | **132,00 (+14,9%)** |
+| Đặt vé có gửi lại yêu cầu | 288,31 | **251,58 (−12,7%)** | 133,02 | **152,45 (+14,6%)** |
+| Tìm chuyến xen kẽ đặt vé có gửi lại | 275,21 | **217,13 (−21,1%)** | 150,66 | **269,12 (+78,6%)** |
+
+Khi cả hai bản trả đầy đủ, dữ liệu chuyến khớp từng trường. Ở cả hai kịch bản có gửi lại, số booking trùng và số ghế bị trừ thừa đều **giảm từ 200 xuống 0 mỗi lượt**. [Kết quả và đối soát bản tích hợp](load-tests/results/phase2/phase2-abc-results-20261201T151640-745003Z/README.md)
+
+### 7.5. Tổng quan kiến trúc sau cải tiến
+
+Hệ thống gồm một ứng dụng Spring Boot tổ chức theo mô hình modular monolith và một cơ sở dữ liệu PostgreSQL dùng chung. Trong ứng dụng, luồng tìm chuyến đọc dữ liệu phục vụ hiển thị. Luồng đặt vé kiểm tra xem yêu cầu đã được xử lý chưa nếu có mã yêu cầu. Với lần đặt mới, hệ thống kiểm tra ghế, cập nhật số ghế còn trống và lưu booking trong cùng một giao dịch.
+
+```mermaid
+flowchart LR
+    Client[Người dùng / Ứng dụng] --> API
+    subgraph App[Ứng dụng Spring Boot]
+        API[API / Spring Security]
+        API --> Search[Tìm chuyến]
+        Search --> Page[Lọc chuyến và trả kết quả]
+        API --> Booking[Đặt vé]
+        Booking --> Check{Đã đặt với mã này?}
+        Check -->|Có| Replay[Đọc lại kết quả đặt vé]
+        Check -->|Chưa có hoặc không gửi mã| Create[Kiểm tra ghế, trừ ghế và lưu booking]
+    end
+    Page --> DB[(PostgreSQL)]
+    Replay --> DB
+    Create --> DB
+```
